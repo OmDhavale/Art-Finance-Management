@@ -1,6 +1,7 @@
 import jwt from "jsonwebtoken";
 import User from "../models/user.model.js";
 import { performHardDelete } from "../controllers/user.controller.js";
+import { applyExpiredPlan, validateManagerAccess } from "../utils/subscriptionAccess.js";
 
 /**
  * VERIFY TOKEN MIDDLEWARE
@@ -35,23 +36,6 @@ export const verifyToken = async (req, res, next) => {
             });
         }
 
-        // // Automatic plan expiry check
-        // if (user.plan === 'PRO' && user.planExpiresAt && new Date() > user.planExpiresAt) {
-        //     user.plan = 'FREE';
-        //     await user.save();
-        // }
-        // Remove legacy/demo PRO flags that were set by old client-controlled endpoints.
-        // A valid entitlement must originate from an authenticated provider (Google Play or Razorpay).
-        if (user.plan === 'PRO' && !['google_play', 'razorpay'].includes(user.billing?.provider)) {
-            user.plan = 'FREE';
-            user.planExpiresAt = null;
-            await user.save();
-        } else if (user.plan === 'PRO' && user.planExpiresAt && new Date() >= user.planExpiresAt) {
-            user.plan = 'FREE';
-            if (user.billing) user.billing.status = 'EXPIRED';
-            await user.save();
-        }
-
         // ── Account Deletion Grace Period Check ──
         // If the owner requested deletion and the 7-day window has elapsed,
         // perform the hard-delete now (lazy cleanup — no cron needed).
@@ -65,6 +49,23 @@ export const verifyToken = async (req, res, next) => {
                 success: false,
                 message: "Your account has been permanently deleted as per your deletion request.",
             });
+        }
+
+        // Managers inherit subscription entitlement from their owner; revoke access if owner is gone/expired
+        if (user.role === "manager") {
+            const access = await validateManagerAccess(user);
+            if (!access.ok) {
+                return res.status(access.status).json({
+                    success: false,
+                    code: access.code,
+                    message: access.message,
+                });
+            }
+            // Keep in-memory req.user synced to owner's active PRO entitlement without mutating manager DB doc
+            user.plan = access.owner.plan;
+            user.planExpiresAt = access.owner.planExpiresAt;
+        } else {
+            await applyExpiredPlan(user);
         }
 
         req.user = user;

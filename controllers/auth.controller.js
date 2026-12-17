@@ -2,6 +2,7 @@ import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import User from "../models/user.model.js";
 import { performHardDelete } from "./user.controller.js";
+import { applyExpiredPlan, validateManagerAccess } from "../utils/subscriptionAccess.js";
 
 const SALT_ROUNDS = 10;
 
@@ -18,20 +19,6 @@ const generateToken = (user) => {
         process.env.JWT_SECRET,
         { expiresIn: "7d" }
     );
-};
-
-const applyExpiredPlan = async (user) => {
-    // The former demo endpoint allowed client-controlled PRO activation.
-    // After billing rollout, only Google Play-verified entitlements are valid.
-    if (user.plan === "PRO" && user.billing?.provider !== "google_play") {
-        user.plan = "FREE";
-        user.planExpiresAt = null;
-        await user.save();
-    } else if (user.plan === "PRO" && user.planExpiresAt && new Date() >= user.planExpiresAt) {
-        user.plan = "FREE";
-        if (user.billing) user.billing.status = "EXPIRED";
-        await user.save();
-    }
 };
 // ─── Register Murtikar (Self Registration) ────────────────────────────────────
 
@@ -115,6 +102,7 @@ export const register = async (req, res) => {
  *  - Compare submitted password against stored bcrypt hash.
  *  - Return JWT token + user object (without password) on success.
  */
+
 export const login = async (req, res) => {
     try {
         const { phone, password } = req.body;
@@ -126,8 +114,8 @@ export const login = async (req, res) => {
             });
         }
 
-        // Fetch user WITH password (select override needed since we never select it by default)
         const user = await User.findOne({ phone }).select("+password");
+
         if (!user) {
             return res.status(401).json({
                 success: false,
@@ -142,69 +130,70 @@ export const login = async (req, res) => {
             });
         }
 
-        // ── Account Deletion Grace Period Check on Login ──
-        // If the owner requested deletion and the 7-day window has elapsed,
-        // perform the hard-delete and block login.
+        // Account deletion grace period check
         if (user.deletionScheduledFor && new Date() >= user.deletionScheduledFor) {
             try {
                 await performHardDelete(user._id);
             } catch (deleteErr) {
                 console.error("Hard-delete on login failed:", deleteErr);
             }
+
             return res.status(401).json({
                 success: false,
                 message: "Your account has been permanently deleted as per your deletion request.",
             });
         }
 
-        // If this is a manager, check if the owner's account has been deleted
-        if (user.role === "manager" && user.ownerId) {
-            const owner = await User.findById(user.ownerId);
-            if (!owner) {
-                // Owner was already deleted — delete this orphan manager too
-                await User.findByIdAndDelete(user._id);
-                return res.status(401).json({
-                    success: false,
-                    message: "The workshop owner's account has been deleted. This manager account is no longer valid.",
-                });
-            }
-            if (owner.deletionScheduledFor && new Date() >= owner.deletionScheduledFor) {
-                try {
-                    await performHardDelete(owner._id);
-                } catch (deleteErr) {
-                    console.error("Hard-delete on manager login failed:", deleteErr);
-                }
-                return res.status(401).json({
-                    success: false,
-                    message: "The workshop owner's account has been permanently deleted. This manager account is no longer valid.",
-                });
-            }
-        }
-
-        // Compare passwords
+        // Verify password first
         const isMatch = await bcrypt.compare(password, user.password);
+
         if (!isMatch) {
             return res.status(401).json({
                 success: false,
                 message: "Invalid phone number or password.",
             });
         }
-        await applyExpiredPlan(user);
+
+        // ── MANAGER ACCOUNT VALIDATION ──
+        let managerOwner = null;
+        if (user.role === "manager") {
+            const access = await validateManagerAccess(user);
+            if (!access.ok) {
+                return res.status(access.status).json({
+                    success: false,
+                    code: access.code,
+                    message: access.message,
+                });
+            }
+            managerOwner = access.owner;
+        } else {
+            // Apply expiry logic to the logged-in account
+            await applyExpiredPlan(user);
+        }
+
         const token = generateToken(user);
 
-        // Strip password from response
         const userObj = user.toObject();
         delete userObj.password;
+        if (managerOwner) {
+            // Reflect the owner's active PRO entitlement on the manager session payload
+            userObj.plan = managerOwner.plan;
+            userObj.planExpiresAt = managerOwner.planExpiresAt;
+        }
 
         return res.status(200).json({
             success: true,
             token,
             user: userObj,
         });
+
     } catch (error) {
+        console.error("Login error:", error);
+
         return res.status(500).json({
             success: false,
             message: error.message || "Internal server error",
         });
     }
 };
+

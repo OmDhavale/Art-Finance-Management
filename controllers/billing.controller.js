@@ -144,6 +144,17 @@ export const verifyPurchase = syncPurchase;
 export const restorePurchase = syncPurchase;
 
 export const getBillingStatus = async (req, res) => {
+  if (req.user.role === "manager") {
+    // verifyToken already validated the owner and synced req.user.plan / planExpiresAt
+    return res.status(200).json({
+      success: true,
+      data: {
+        plan: req.user.plan,
+        planExpiresAt: req.user.planExpiresAt,
+        billing: req.user.billing,
+      },
+    });
+  }
   const user = await User.findById(req.user._id).select("plan planExpiresAt billing");
   return res.status(200).json({ success: true, data: { plan: user.plan, planExpiresAt: user.planExpiresAt, billing: user.billing } });
 };
