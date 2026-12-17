@@ -44,7 +44,11 @@ app.use("/api/bookings", bookingRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/portal", portalRoutes);
 app.use("/api/billing", billingRoutes);
-
+app.get('/api/app-config', (req, res) => {
+    res.json({
+        PRO_PLAN_PRICE: Number(process.env.PRO_PLAN_PRICE_INR) || 999
+    });
+});
 // ─── 404 Handler ─────────────────────────────────────────────────────────────
 app.use((req, res) => {
     res.status(404).json({
