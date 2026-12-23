@@ -102,6 +102,83 @@ export const createRazorpayOrder = async (req, res) => {
 };
 
 /**
+ * Atomically records SubscriptionPurchase and upgrades User to 1-Year PRO.
+ */
+const activateRazorpayPro = async ({ userId, orderId, payment, signature = null, autoRenewing = false }) => {
+  const paymentId = payment.id;
+  const existing = await SubscriptionPurchase.findOne({ purchaseToken: paymentId }).select("userId");
+  if (existing && String(existing.userId) !== String(userId)) {
+    const err = new Error("This Razorpay payment is already linked to another account.");
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const verifiedAt = new Date();
+  const currentUser = await User.findById(userId);
+  if (!currentUser) {
+    const err = new Error("User not found.");
+    err.statusCode = 404;
+    throw err;
+  }
+
+  // If user already has an active PRO subscription that expires in the future, extend from that date!
+  const baseDate = currentUser.plan === "PRO" && currentUser.planExpiresAt && new Date(currentUser.planExpiresAt) > verifiedAt
+    ? new Date(currentUser.planExpiresAt)
+    : verifiedAt;
+
+  const expiryTime = new Date(baseDate.getTime() + 365 * 24 * 60 * 60 * 1000);
+
+  await SubscriptionPurchase.findOneAndUpdate(
+    { purchaseToken: paymentId },
+    {
+      $set: {
+        userId,
+        provider: "razorpay",
+        productId: PRODUCT_ID,
+        orderId: orderId || payment.order_id || null,
+        paymentId,
+        subscriptionState: "ACTIVE",
+        acknowledgementState: "ACKNOWLEDGED",
+        expiryTime,
+        autoRenewing,
+        lastVerifiedAt: verifiedAt,
+        metadata: {
+          amount: payment.amount,
+          currency: payment.currency,
+          method: payment.method,
+          email: payment.email,
+          contact: payment.contact,
+          ...(signature ? { signature } : {}),
+        },
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  );
+
+  const updatedUser = await User.findByIdAndUpdate(
+    userId,
+    {
+      $set: {
+        plan: "PRO",
+        planExpiresAt: expiryTime,
+        "billing.provider": "razorpay",
+        "billing.productId": PRODUCT_ID,
+        "billing.purchaseToken": paymentId,
+        "billing.orderId": orderId || payment.order_id || null,
+        "billing.paymentId": paymentId,
+        "billing.status": "ACTIVE",
+        "billing.expiresAt": expiryTime,
+        "billing.autoRenewing": autoRenewing,
+        "billing.lastVerifiedAt": verifiedAt,
+      },
+    },
+    { new: true }
+  ).select("-password +billing.purchaseToken");
+
+  return updatedUser;
+};
+
+/**
  * POST /api/billing/razorpay/verify-payment
  * Cryptographically verifies HMAC-SHA256 signature, validates payment with Razorpay API,
  * and activates 1-year PRO plan.
@@ -137,16 +214,7 @@ export const verifyRazorpayPayment = async (req, res) => {
       });
     }
 
-    // Step 2: Prevent duplicate token claims across different accounts
-    const existing = await SubscriptionPurchase.findOne({ purchaseToken: razorpay_payment_id }).select("userId");
-    if (existing && String(existing.userId) !== String(userId)) {
-      return res.status(409).json({
-        success: false,
-        message: "This Razorpay payment is already linked to another account.",
-      });
-    }
-
-    // Step 3: Fetch verified payment state from Razorpay API
+    // Step 2: Fetch verified payment state from Razorpay API
     const razorpay = getRazorpayInstance();
     const payment = await razorpay.payments.fetch(razorpay_payment_id);
 
@@ -161,65 +229,14 @@ export const verifyRazorpayPayment = async (req, res) => {
       }
     }
 
-    // Step 4: Calculate 1-Year (365 days) TTL Expiration
-    const verifiedAt = new Date();
-    const currentUser = await User.findById(userId);
-
-    // If user already has an active PRO subscription that expires in the future, extend from that date!
-    const baseDate = currentUser?.plan === "PRO" && currentUser?.planExpiresAt && new Date(currentUser.planExpiresAt) > verifiedAt
-      ? new Date(currentUser.planExpiresAt)
-      : verifiedAt;
-
-    const expiryTime = new Date(baseDate.getTime() + 365 * 24 * 60 * 60 * 1000);
-
-    // Step 5: Save audit record in subscription_purchases
-    await SubscriptionPurchase.findOneAndUpdate(
-      { purchaseToken: razorpay_payment_id },
-      {
-        $set: {
-          userId,
-          provider: "razorpay",
-          productId: PRODUCT_ID,
-          orderId: razorpay_order_id,
-          paymentId: razorpay_payment_id,
-          subscriptionState: "ACTIVE",
-          acknowledgementState: "ACKNOWLEDGED",
-          expiryTime,
-          autoRenewing: false,
-          lastVerifiedAt: verifiedAt,
-          metadata: {
-            amount: payment.amount,
-            currency: payment.currency,
-            method: payment.method,
-            email: payment.email,
-            contact: payment.contact,
-            signature: razorpay_signature,
-          },
-        },
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
-
-    // Step 6: Upgrade User to PRO
-    const updatedUser = await User.findByIdAndUpdate(
+    // Step 3: Record SubscriptionPurchase & Upgrade User to PRO
+    const updatedUser = await activateRazorpayPro({
       userId,
-      {
-        $set: {
-          plan: "PRO",
-          planExpiresAt: expiryTime,
-          "billing.provider": "razorpay",
-          "billing.productId": PRODUCT_ID,
-          "billing.purchaseToken": razorpay_payment_id,
-          "billing.orderId": razorpay_order_id,
-          "billing.paymentId": razorpay_payment_id,
-          "billing.status": "ACTIVE",
-          "billing.expiresAt": expiryTime,
-          "billing.autoRenewing": false,
-          "billing.lastVerifiedAt": verifiedAt,
-        },
-      },
-      { new: true }
-    ).select("-password +billing.purchaseToken");
+      orderId: razorpay_order_id,
+      payment,
+      signature: razorpay_signature,
+      autoRenewing: false,
+    });
 
     return res.status(200).json({
       success: true,
@@ -228,7 +245,7 @@ export const verifyRazorpayPayment = async (req, res) => {
     });
   } catch (error) {
     console.error("Razorpay verification failed:", error);
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Failed to verify Razorpay payment.",
     });
@@ -249,7 +266,7 @@ export const handleRazorpayWebhook = async (req, res) => {
       return res.status(401).json({ success: false, message: "Missing webhook secret or signature." });
     }
 
-    const payload = JSON.stringify(req.body);
+    const payload = req.rawBody || JSON.stringify(req.body);
     const expectedSignature = crypto
       .createHmac("sha256", webhookSecret)
       .update(payload)
@@ -261,6 +278,27 @@ export const handleRazorpayWebhook = async (req, res) => {
 
     const { event, payload: eventData } = req.body;
 
+    // Handle standard Order payment capture (server-side fallback if client verify-payment failed)
+    if (event === "payment.captured") {
+      const payment = eventData?.payment?.entity;
+      if (payment?.id) {
+        let userId = payment.notes?.userId;
+        if (!userId && payment.order_id) {
+          const razorpay = getRazorpayInstance();
+          const order = await razorpay.orders.fetch(payment.order_id);
+          userId = order?.notes?.userId;
+        }
+        if (userId) {
+          await activateRazorpayPro({
+            userId,
+            orderId: payment.order_id,
+            payment,
+            autoRenewing: false,
+          });
+        }
+      }
+    }
+
     // Handle Recurring Subscription Auto-debit (UPI Autopay / Card recurring)
     if (event === "subscription.charged") {
       const subscription = eventData?.subscription?.entity;
@@ -268,7 +306,14 @@ export const handleRazorpayWebhook = async (req, res) => {
       const customerNotes = subscription?.notes || payment?.notes || {};
       const userId = customerNotes.userId;
 
-      if (userId) {
+      if (userId && payment?.id) {
+        await activateRazorpayPro({
+          userId,
+          orderId: payment.order_id || subscription?.id || null,
+          payment,
+          autoRenewing: true,
+        });
+      } else if (userId) {
         const verifiedAt = new Date();
         const expiryTime = new Date(verifiedAt.getTime() + 365 * 24 * 60 * 60 * 1000);
 
